@@ -14,6 +14,9 @@
 
 #include "mjlib/multiplex/micro_server.h"
 
+#include <cstring>
+#include <map>
+#include <string>
 #include <vector>
 
 #include <boost/crc.hpp>
@@ -51,6 +54,8 @@ class Server : public MicroServer::Server {
     BOOST_TEST(start_called_ == true);
     if (type_index == 0) {
       return MicroServer::Value(int8_values.at(reg));
+    } else if (type_index == 1 && int16_values.count(reg)) {
+      return MicroServer::Value(int16_values.at(reg));
     } else if (type_index == 2) {
       return MicroServer::Value(int32_values.at(reg));
     } else if (type_index == 3) {
@@ -76,6 +81,8 @@ class Server : public MicroServer::Server {
   std::map<uint32_t, int8_t> int8_values = {
     { 0, 3 },
   };
+
+  std::map<uint32_t, int16_t> int16_values;
 
   std::map<uint32_t, int32_t> int32_values = {
     { 9, 0x09080706, },
@@ -1931,4 +1938,488 @@ BOOST_FIXTURE_TEST_CASE(ReceiveOverrunReinterpretsAsSubframes, Fixture) {
   BOOST_TEST(dut.stats()->receive_overrun == 1u);
   // No spurious register write should be observed.
   BOOST_TEST(server.writes_.empty());
+}
+
+namespace {
+// A datagram transport which, like CAN-FD, carries at most 64 bytes
+// per frame and adds no framing of its own.
+class Max64DatagramServer : public MicroDatagramServer {
+ public:
+  Max64DatagramServer(int max_size = 64) : max_size_(max_size) {}
+
+  void AsyncRead(Header* header, const base::string_span& data,
+                 const micro::SizeCallback& callback) override {
+    read_header_ = header;
+    read_data_ = data;
+    read_callback_ = callback;
+  }
+
+  void AsyncWrite(const Header& tx_header,
+                  const std::string_view& data,
+                  const Header&,
+                  const micro::SizeCallback& callback) override {
+    BOOST_TEST(data.size() <= static_cast<size_t>(max_size_));
+    write_count_++;
+    write_header_ = tx_header;
+    write_data_ = std::string(data);
+    callback(micro::error_code(), data.size());
+  }
+
+  Properties properties() const override {
+    Properties properties;
+    properties.max_size = max_size_;
+    return properties;
+  }
+
+  void Inject(int source, int destination, const std::string_view& data) {
+    BOOST_TEST_REQUIRE(!!read_callback_);
+    BOOST_TEST_REQUIRE(static_cast<std::ptrdiff_t>(data.size()) <=
+                       read_data_.size());
+    std::memcpy(read_data_.data(), data.data(), data.size());
+    read_header_->source = source;
+    read_header_->destination = destination;
+    read_header_->size = data.size();
+    auto callback = read_callback_;
+    read_callback_ = {};
+    callback(micro::error_code(), data.size());
+  }
+
+  int write_count_ = 0;
+  Header write_header_;
+  std::string write_data_;
+
+ private:
+  const int max_size_;
+  Header* read_header_ = nullptr;
+  base::string_span read_data_;
+  micro::SizeCallback read_callback_;
+};
+
+struct Max64Fixture : test::PersistentConfigFixture {
+  Server server;
+  Max64DatagramServer datagram_server;
+  MicroServer dut{&pool, &datagram_server, MicroServer::Options()};
+
+  Max64Fixture(int max_size = 64) : datagram_server(max_size) {
+    for (uint32_t reg : {0x01, 0x02, 0x03, 0x30, 0x31, 0x32,
+                         0x38, 0x39, 0x70}) {
+      server.int32_values[reg] = 0x10000000 + reg;
+    }
+    for (uint32_t reg : {0x0d, 0x0e, 0x0f}) {
+      server.int16_values[reg] = 0x2000 + reg;
+    }
+    server.int8_values[0x0b] = 1;
+    server.int8_values[0x5f] = 0;
+
+    dut.Start(&server);
+  }
+
+  void Poll() {
+    event_queue.Poll();
+    dut.Poll();
+  }
+};
+
+// The query from https://github.com/mjbots/moteus/issues/124, less
+// the trailing NOP padding.
+const uint8_t kMax64Query[] = {
+  0x01, 0x00, 0x00,  // write 1 int8, reg 0x00
+  0x11, 0x00,  // read 1 int8, reg 0x00
+  0x1b, 0x01,  // read 3 int32, reg 0x01
+  0x1a, 0x38,  // read 2 int32, reg 0x38
+  0x17, 0x0d,  // read 3 int16, reg 0x0d
+  0x11, 0x0b,  // read 1 int8, reg 0x0b
+  0x11, 0x5f,  // read 1 int8, reg 0x5f
+  0x19, 0x70,  // read 1 int32, reg 0x70
+  0x1b, 0x30,  // read 3 int32, reg 0x30
+};
+
+// And the 61 byte reply it should produce.
+const uint8_t kMax64Reply[] = {
+  0x21, 0x00, 0x03,
+  0x2b, 0x01,
+    0x01, 0x00, 0x00, 0x10,
+    0x02, 0x00, 0x00, 0x10,
+    0x03, 0x00, 0x00, 0x10,
+  0x2a, 0x38,
+    0x38, 0x00, 0x00, 0x10,
+    0x39, 0x00, 0x00, 0x10,
+  0x27, 0x0d,
+    0x0d, 0x20,
+    0x0e, 0x20,
+    0x0f, 0x20,
+  0x21, 0x0b, 0x01,
+  0x21, 0x5f, 0x00,
+  0x29, 0x70,
+    0x70, 0x00, 0x00, 0x10,
+  0x2b, 0x30,
+    0x30, 0x00, 0x00, 0x10,
+    0x31, 0x00, 0x00, 0x10,
+    0x32, 0x00, 0x00, 0x10,
+};
+
+std::string MakeString(const uint8_t* data, size_t size) {
+  return std::string(reinterpret_cast<const char*>(data), size);
+}
+}
+
+BOOST_FIXTURE_TEST_CASE(ReadNearTransportMaxSize, Max64Fixture) {
+  // A reply which fits within the transport's maximum size must be
+  // emitted in full.  Previously, any subframe which began with less
+  // than a fixed worst-case reserve remaining was silently dropped,
+  // which on a 64 byte transport discarded every read whose reply
+  // started beyond byte 41.
+  Poll();
+
+  std::string query = MakeString(kMax64Query, sizeof(kMax64Query));
+  query.push_back(0x50);  // NOP padding, as CAN-FD would require
+
+  datagram_server.Inject(0x80, 0x01, query);
+  Poll();
+
+  BOOST_TEST(datagram_server.write_count_ == 1);
+  BOOST_TEST(datagram_server.write_data_ ==
+             MakeString(kMax64Reply, sizeof(kMax64Reply)));
+  BOOST_TEST(dut.stats()->response_buffer_full == 0u);
+}
+
+BOOST_FIXTURE_TEST_CASE(ReadExactlyTransportMaxSize, Max64Fixture) {
+  // One more 3 byte reply brings the total to exactly 64 bytes, which
+  // still fits.
+  Poll();
+
+  std::string query = MakeString(kMax64Query, sizeof(kMax64Query));
+  query.push_back(0x11);  // read 1 int8
+  query.push_back(0x0b);  // reg 0x0b
+
+  std::string expected = MakeString(kMax64Reply, sizeof(kMax64Reply));
+  expected.push_back(0x21);
+  expected.push_back(0x0b);
+  expected.push_back(0x01);
+  BOOST_TEST_REQUIRE(expected.size() == 64u);
+
+  datagram_server.Inject(0x80, 0x01, query);
+  Poll();
+
+  BOOST_TEST(datagram_server.write_count_ == 1);
+  BOOST_TEST(datagram_server.write_data_ == expected);
+  BOOST_TEST(dut.stats()->response_buffer_full == 0u);
+}
+
+BOOST_FIXTURE_TEST_CASE(ReadBeyondTransportMaxSize, Max64Fixture) {
+  // A read which does not fit is replaced with a read error, and
+  // everything before it is still reported intact.
+  Poll();
+
+  std::string query = MakeString(kMax64Query, sizeof(kMax64Query));
+  query.push_back(0x19);  // read 1 int32
+  query.push_back(0x70);  // reg 0x70
+
+  std::string expected = MakeString(kMax64Reply, sizeof(kMax64Reply));
+  expected.push_back(0x31);  // read error
+  expected.push_back(0x70);  // reg 0x70
+  expected.push_back(0x02);  // error
+  BOOST_TEST_REQUIRE(expected.size() == 64u);
+
+  datagram_server.Inject(0x80, 0x01, query);
+  Poll();
+
+  BOOST_TEST(datagram_server.write_count_ == 1);
+  BOOST_TEST(datagram_server.write_data_ == expected);
+  BOOST_TEST(dut.stats()->response_buffer_full == 1u);
+}
+
+BOOST_FIXTURE_TEST_CASE(ReadHugeCountTransportMaxSize, Max64Fixture) {
+  // A register count large enough to wrap a 32 bit reply size
+  // calculation must still be rejected.
+  Poll();
+
+  const uint8_t kQuery[] = {
+    0x18,  // read N int32
+    0x81, 0x80, 0x80, 0x80, 0x04,  // N = 0x40000001
+    0x01,  // reg 0x01
+  };
+  const uint8_t kReply[] = {
+    0x31, 0x01, 0x02,  // read error, reg 0x01, error 2
+  };
+
+  datagram_server.Inject(0x80, 0x01, MakeString(kQuery, sizeof(kQuery)));
+  Poll();
+
+  BOOST_TEST(datagram_server.write_count_ == 1);
+  BOOST_TEST(datagram_server.write_data_ ==
+             MakeString(kReply, sizeof(kReply)));
+  BOOST_TEST(dut.stats()->response_buffer_full == 1u);
+}
+
+namespace {
+struct Max64TunnelFixture : Max64Fixture {
+  micro::AsyncStream* tunnel{dut.MakeTunnel(9)};
+
+  // More than will fit in any one frame.
+  std::string tunnel_data;
+  int write_count = 0;
+  ssize_t write_size = 0;
+
+  Max64TunnelFixture(int max_size = 64) : Max64Fixture(max_size) {
+    for (int i = 0; i < 300; i++) {
+      tunnel_data.push_back('a' + (i % 26));
+    }
+    Poll();
+  }
+
+  void StartTunnelWrite() {
+    tunnel->AsyncWriteSome(
+        tunnel_data,
+        [&](micro::error_code ec, ssize_t size) {
+          BOOST_TEST(!ec);
+          write_count++;
+          write_size = size;
+        });
+    Poll();
+  }
+
+  std::string Cycle(const std::string& query) {
+    const int old_count = datagram_server.write_count_;
+    datagram_server.Inject(0x80, 0x01, query);
+    Poll();
+    if (datagram_server.write_count_ == old_count) { return ""; }
+    return datagram_server.write_data_;
+  }
+
+  // The expected server to client subframe for @p size bytes.
+  std::string TunnelReply(size_t size) const {
+    BOOST_TEST_REQUIRE(size < 128u);
+    std::string result;
+    result.push_back(0x41);
+    result.push_back(0x09);
+    result.push_back(static_cast<char>(size));
+    return result + tunnel_data.substr(0, size);
+  }
+
+  std::string FlowReply(uint8_t packet_number, size_t size) const {
+    BOOST_TEST_REQUIRE(size < 128u);
+    std::string result;
+    result.push_back(0x43);
+    result.push_back(0x09);
+    result.push_back(static_cast<char>(packet_number));
+    result.push_back(static_cast<char>(size));
+    return result + tunnel_data.substr(0, size);
+  }
+};
+
+struct Max256TunnelFixture : Max64TunnelFixture {
+  Max256TunnelFixture() : Max64TunnelFixture(256) {}
+};
+
+std::string MakePoll(uint8_t max_bytes) {
+  const uint8_t data[] = { 0x42, 0x09, max_bytes };
+  return MakeString(data, sizeof(data));
+}
+
+std::string MakeFlowPoll(uint8_t packet_number, uint8_t max_bytes) {
+  const uint8_t data[] = { 0x44, 0x09, packet_number, max_bytes };
+  return MakeString(data, sizeof(data));
+}
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelPollFillsTransportMaxSize, Max64TunnelFixture) {
+  // A poll may be answered with as much data as fills the frame
+  // exactly.
+  StartTunnelWrite();
+
+  const auto reply = Cycle(MakePoll(100));
+  BOOST_TEST(reply.size() == 64u);
+  BOOST_TEST(reply == TunnelReply(61));
+  BOOST_TEST(write_count == 1);
+  BOOST_TEST(write_size == 61);
+  BOOST_TEST(dut.stats()->response_buffer_full == 0u);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelPollHonorsMaxBytes, Max64TunnelFixture) {
+  StartTunnelWrite();
+
+  const auto reply = Cycle(MakePoll(48));
+  BOOST_TEST(reply == TunnelReply(48));
+  BOOST_TEST(write_size == 48);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelPollAfterReadFillsRemainder, Max64TunnelFixture) {
+  // When other subframes have already used some of the response, a
+  // poll gets exactly what is left.
+  StartTunnelWrite();
+
+  const uint8_t kRead[] = { 0x1b, 0x01 };  // read 3 int32, reg 0x01
+  const auto reply = Cycle(MakeString(kRead, sizeof(kRead)) + MakePoll(61));
+
+  // The read reply is the first 17 bytes of kMax64Reply less the
+  // initial 3 byte int8 reply, or 14 bytes.
+  const auto read_reply = MakeString(kMax64Reply, sizeof(kMax64Reply))
+      .substr(3, 14);
+  BOOST_TEST(reply.size() == 64u);
+  BOOST_TEST(reply == read_reply + TunnelReply(47));
+  BOOST_TEST(write_size == 47);
+  BOOST_TEST(dut.stats()->response_buffer_full == 0u);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelPollWithNoRoom, Max64TunnelFixture) {
+  // With no room for even an empty tunnel response, the poll is
+  // ignored, the data is kept for later, and subsequent subframes in
+  // the same frame are still processed.
+  StartTunnelWrite();
+
+  std::string query = MakeString(kMax64Query, sizeof(kMax64Query));
+  query.push_back(0x11);  // read 1 int8
+  query.push_back(0x0b);  // reg 0x0b
+  query += MakePoll(61);
+  query.push_back(0x01);  // write 1 int8
+  query.push_back(0x05);  // reg 0x05
+  query.push_back(0x07);  // value
+
+  std::string expected = MakeString(kMax64Reply, sizeof(kMax64Reply));
+  expected.push_back(0x21);
+  expected.push_back(0x0b);
+  expected.push_back(0x01);
+
+  BOOST_TEST(Cycle(query) == expected);
+  BOOST_TEST(write_count == 0);
+  BOOST_TEST(dut.stats()->response_buffer_full == 1u);
+  BOOST_TEST_REQUIRE(server.writes_.size() == 2u);
+  BOOST_TEST(server.writes_.back().reg == 5u);
+
+  // The data is all still there for the next poll.
+  BOOST_TEST(Cycle(MakePoll(61)) == TunnelReply(61));
+  BOOST_TEST(write_count == 1);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelPollWithRoomForEmpty, Max64TunnelFixture) {
+  // With exactly 3 bytes left, only an empty response fits.
+  StartTunnelWrite();
+
+  const auto query =
+      MakeString(kMax64Query, sizeof(kMax64Query)) + MakePoll(61);
+  const auto expected =
+      MakeString(kMax64Reply, sizeof(kMax64Reply)) + TunnelReply(0);
+
+  const auto reply = Cycle(query);
+  BOOST_TEST(reply.size() == 64u);
+  BOOST_TEST(reply == expected);
+  BOOST_TEST(write_count == 0);
+  BOOST_TEST(dut.stats()->response_buffer_full == 0u);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelClientToServerWithNoRoom, Max64TunnelFixture) {
+  // Data sent to us is delivered even if there is no room to respond.
+  StartTunnelWrite();
+
+  char read_buffer[16] = {};
+  ssize_t read_size = 0;
+  tunnel->AsyncReadSome(
+      read_buffer, [&](micro::error_code ec, ssize_t size) {
+        BOOST_TEST(!ec);
+        read_size = size;
+      });
+
+  std::string query = MakeString(kMax64Query, sizeof(kMax64Query));
+  query.push_back(0x11);  // read 1 int8
+  query.push_back(0x0b);  // reg 0x0b
+  query.push_back(0x40);  // client to server
+  query.push_back(0x09);  // channel 9
+  query.push_back(0x02);  // 2 bytes
+  query += "hi";
+
+  std::string expected = MakeString(kMax64Reply, sizeof(kMax64Reply));
+  expected.push_back(0x21);
+  expected.push_back(0x0b);
+  expected.push_back(0x01);
+
+  BOOST_TEST(Cycle(query) == expected);
+  BOOST_TEST(std::string_view(read_buffer, read_size) == "hi");
+  BOOST_TEST(write_count == 0);
+  BOOST_TEST(dut.stats()->response_buffer_full == 1u);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelClientToServerFillsTransportMaxSize,
+                        Max64TunnelFixture) {
+  StartTunnelWrite();
+
+  const uint8_t kQuery[] = { 0x40, 0x09, 0x00 };
+  const auto reply = Cycle(MakeString(kQuery, sizeof(kQuery)));
+  BOOST_TEST(reply.size() == 64u);
+  BOOST_TEST(reply == TunnelReply(61));
+  BOOST_TEST(write_size == 61);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelFlowPollFillsTransportMaxSize,
+                        Max64TunnelFixture) {
+  StartTunnelWrite();
+
+  const auto reply = Cycle(MakeFlowPoll(0, 100));
+  BOOST_TEST(reply.size() == 64u);
+  BOOST_TEST(reply == FlowReply(1, 60));
+  // Not yet acknowledged.
+  BOOST_TEST(write_count == 0);
+
+  BOOST_TEST(Cycle(MakeFlowPoll(1, 0)) == FlowReply(2, 0));
+  BOOST_TEST(write_count == 1);
+  BOOST_TEST(write_size == 60);
+  BOOST_TEST(dut.stats()->response_buffer_full == 0u);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelFlowRetransmitWithNoRoom, Max64TunnelFixture) {
+  // A retransmission must be identical to the original.  If it will
+  // not fit behind other subframes, nothing is sent and no state
+  // changes.
+  StartTunnelWrite();
+
+  BOOST_TEST(Cycle(MakeFlowPoll(0, 100)) == FlowReply(1, 60));
+
+  const uint8_t kRead[] = { 0x1b, 0x01 };  // read 3 int32, reg 0x01
+  const auto read_reply = MakeString(kMax64Reply, sizeof(kMax64Reply))
+      .substr(3, 14);
+  BOOST_TEST(Cycle(MakeString(kRead, sizeof(kRead)) + MakeFlowPoll(0, 100)) ==
+             read_reply);
+  BOOST_TEST(dut.stats()->response_buffer_full == 1u);
+  BOOST_TEST(write_count == 0);
+
+  // On its own, the retransmission fits.
+  BOOST_TEST(Cycle(MakeFlowPoll(0, 100)) == FlowReply(1, 60));
+  BOOST_TEST(write_count == 0);
+
+  // And can then be acknowledged.
+  BOOST_TEST(Cycle(MakeFlowPoll(1, 0)) == FlowReply(2, 0));
+  BOOST_TEST(write_count == 1);
+  BOOST_TEST(write_size == 60);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelFlowPollWithNoRoom, Max64TunnelFixture) {
+  // With no room to respond, an acknowledgment is not processed.
+  StartTunnelWrite();
+
+  BOOST_TEST(Cycle(MakeFlowPoll(0, 100)) == FlowReply(1, 60));
+
+  std::string query = MakeString(kMax64Query, sizeof(kMax64Query));
+  query += MakeFlowPoll(1, 100);
+  BOOST_TEST(Cycle(query) == MakeString(kMax64Reply, sizeof(kMax64Reply)));
+  BOOST_TEST(write_count == 0);
+  BOOST_TEST(dut.stats()->response_buffer_full == 1u);
+
+  BOOST_TEST(Cycle(MakeFlowPoll(1, 0)) == FlowReply(2, 0));
+  BOOST_TEST(write_count == 1);
+}
+
+BOOST_FIXTURE_TEST_CASE(TunnelPollTwoByteSize, Max256TunnelFixture) {
+  // On a larger transport, the size needs a two byte varuint, which
+  // must be accounted for when filling the frame.
+  StartTunnelWrite();
+
+  const uint8_t kQuery[] = { 0x42, 0x09, 0xff, 0x7f };  // max 16383
+  const auto reply = Cycle(MakeString(kQuery, sizeof(kQuery)));
+
+  // 252 == 0xfc 0x01
+  const uint8_t kHeader[] = { 0x41, 0x09, 0xfc, 0x01 };
+  BOOST_TEST(reply.size() == 256u);
+  BOOST_TEST(reply ==
+             MakeString(kHeader, sizeof(kHeader)) + tunnel_data.substr(0, 252));
+  BOOST_TEST(write_size == 252);
 }

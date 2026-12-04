@@ -117,14 +117,6 @@ class MicroServer::Impl {
     ssize_t flow_pending_size_ = 0;
   };
 
-  // Worst-case bytes the response code may emit for a single subframe
-  // (subframe type varuint + register/channel varuint + payload size
-  // varuint + CRC + slack).  ProcessSubframes refuses to invoke a
-  // handler when the response buffer's remaining space drops below
-  // this threshold so handlers cannot scribble past the end.
-  static constexpr ssize_t kResponseTailReserve =
-      Format::kMaxVaruintSize + Format::kCrcSize + 16;
-
   Impl(micro::Pool* pool,
        MicroDatagramServer* datagram_server,
        const Options& options)
@@ -223,9 +215,9 @@ class MicroServer::Impl {
     // transmit a payload larger than the transport can carry — at
     // best a silent truncation, at worst a buffer overflow inside
     // the transport (e.g. the fixed 64-byte staging buffer in
-    // FDCanMicroServer).  The existing kResponseTailReserve checks
-    // operate on remaining(), so capping the view here transparently
-    // bounds every subframe handler.
+    // FDCanMicroServer).  Every subframe handler checks what it
+    // emits against remaining(), so capping the view here
+    // transparently bounds all of them.
     const std::streamsize effective_size =
         (datagram_properties_.max_size > 0) ?
         std::min<std::streamsize>(options_.buffer_size,
@@ -286,16 +278,6 @@ class MicroServer::Impl {
     BufferReadStream str(buffer_stream);
 
     while (buffer_stream.remaining()) {
-      // Stop processing if the response buffer no longer has headroom
-      // for any handler's worst-case emit; further subframes would
-      // either overflow write_buffer_ or wrap a negative remaining-
-      // space arithmetic into an inflated varuint.
-      if (response_buffer_stream &&
-          response_buffer_stream->remaining() < kResponseTailReserve) {
-        stats_.response_buffer_full++;
-        return;
-      }
-
       const auto maybe_subframe_type = str.ReadVaruint();
       if (!maybe_subframe_type) {
         // The final subframe was malformed.  Guess we'll just ignore it.
@@ -383,6 +365,45 @@ class MicroServer::Impl {
     }
   }
 
+  // @return true if @p size more bytes can be written to the
+  // response.  If not, record that fact.
+  bool ResponseFits(const base::BufferWriteStream* response_buffer_stream,
+                    std::streamsize size) {
+    if (!response_buffer_stream ||
+        response_buffer_stream->remaining() >= size) {
+      return true;
+    }
+    stats_.response_buffer_full++;
+    return false;
+  }
+
+  // @return the most tunnel data which can be emitted, given that
+  // @p header_size bytes of subframe header precede the size varuint,
+  // or a negative value if not even an empty response would fit.  In
+  // the latter case, record that fact.
+  std::streamsize GetMaxTunnelData(
+      const base::BufferWriteStream* response_buffer_stream,
+      std::streamsize header_size) {
+    // This is what remains for the size varuint and the data itself.
+    const std::streamsize space =
+        response_buffer_stream->remaining() - header_size;
+    if (space < 1) {
+      stats_.response_buffer_full++;
+      return -1;
+    }
+    // Sizes up to 127 need a 1 byte varuint, and up to 16383 2 bytes.
+    if (space <= 128) { return space - 1; }
+    return std::min<std::streamsize>(space - 2, 16383);
+  }
+
+  static std::streamsize GetTunnelHeaderSize(uint32_t channel) {
+    return 1 + GetVaruintSize(channel);
+  }
+
+  static std::streamsize GetErrorSize(Register reg, uint32_t error) {
+    return 1 + GetVaruintSize(reg) + GetVaruintSize(error);
+  }
+
   // @return true if malformed
   bool ProcessSubframeClientToServer(
       base::BufferReadStream& buffer_stream,
@@ -426,16 +447,17 @@ class MicroServer::Impl {
 
     // Send our response if necessary.
     if (response_stream) {
+      const auto max_data = GetMaxTunnelData(
+          response_buffer_stream, GetTunnelHeaderSize(*maybe_channel));
+      // The data we were sent has been accepted, there is just no
+      // room to report anything back.
+      if (max_data < 0) { return false; }
+
       response_stream->WriteVaruint(static_cast<uint8_t>(Subframe::kServerToClient));
       response_stream->WriteVaruint(*maybe_channel);
 
-      const auto to_copy = std::max<std::streamsize>(0,
-          std::min<std::streamsize>(
-              datagram_properties_.max_size - kResponseTailReserve,
-              std::min<std::streamsize>(
-                  tunnel.write_buffer_.size(),
-                  response_buffer_stream->remaining() -
-                      kResponseTailReserve)));
+      const auto to_copy = std::min<std::streamsize>(
+          tunnel.write_buffer_.size(), max_data);
       response_stream->WriteVaruint(to_copy);
       if (to_copy > 0) {
         response_stream->base()->write(tunnel.write_buffer_.substr(0, to_copy));
@@ -472,18 +494,17 @@ class MicroServer::Impl {
     auto& tunnel = *maybe_tunnel;
 
     if (response_stream) {
+      const auto max_data = GetMaxTunnelData(
+          response_buffer_stream, GetTunnelHeaderSize(*maybe_channel));
+      // With no room to respond, leave the data for a later poll.
+      if (max_data < 0) { return false; }
+
       response_stream->WriteVaruint(static_cast<uint8_t>(Subframe::kServerToClient));
       response_stream->WriteVaruint(*maybe_channel);
 
-      const auto to_copy = std::max<std::streamsize>(0,
-          std::min<std::streamsize>(
-              datagram_properties_.max_size - kResponseTailReserve,
-              std::min<std::streamsize>(
-                  *maybe_max_bytes,
-                  std::min<std::streamsize>(
-                      tunnel.write_buffer_.size(),
-                      response_buffer_stream->remaining() -
-                          kResponseTailReserve))));
+      const std::streamsize to_copy = std::min<uint32_t>(
+          *maybe_max_bytes,
+          std::min<std::streamsize>(tunnel.write_buffer_.size(), max_data));
       response_stream->WriteVaruint(to_copy);
       if (to_copy > 0) {
         response_stream->base()->write(tunnel.write_buffer_.substr(0, to_copy));
@@ -521,12 +542,29 @@ class MicroServer::Impl {
     auto& tunnel = *maybe_tunnel;
 
     if (response_stream) {
+      // The header additionally has a packet number.
+      const auto header_size = GetTunnelHeaderSize(*maybe_channel) + 1;
+      const bool retransmit =
+          tunnel.flow_pending_ &&
+          *maybe_packet_number != tunnel.flow_packet_number_;
+
+      // If we have no room to respond, then do nothing at all, not
+      // even process an acknowledgment.  The client will see no
+      // response and try again.  A retransmit must be sent in full
+      // or not at all.
+      const auto max_data =
+          GetMaxTunnelData(response_buffer_stream, header_size);
+      if (max_data < 0) { return false; }
+      if (retransmit && tunnel.flow_pending_size_ > max_data) {
+        stats_.response_buffer_full++;
+        return false;
+      }
+
       response_stream->WriteVaruint(
           static_cast<uint8_t>(Subframe::kServerToClientFlow));
       response_stream->WriteVaruint(*maybe_channel);
 
-      if (tunnel.flow_pending_ &&
-          *maybe_packet_number != tunnel.flow_packet_number_) {
+      if (retransmit) {
         // Previous response not acknowledged; retransmit from the
         // still-held write_buffer_.
         response_stream->Write(tunnel.flow_packet_number_);
@@ -556,15 +594,9 @@ class MicroServer::Impl {
         tunnel.flow_packet_number_++;
         response_stream->Write(tunnel.flow_packet_number_);
 
-        const auto to_copy = std::max<std::streamsize>(0,
-            std::min<std::streamsize>(
-                datagram_properties_.max_size - kResponseTailReserve,
-                std::min<std::streamsize>(
-                    *maybe_max_bytes,
-                    std::min<std::streamsize>(
-                        tunnel.write_buffer_.size(),
-                        response_buffer_stream->remaining() -
-                            kResponseTailReserve))));
+        const std::streamsize to_copy = std::min<uint32_t>(
+            *maybe_max_bytes,
+            std::min<std::streamsize>(tunnel.write_buffer_.size(), max_data));
         response_stream->WriteVaruint(to_copy);
 
         if (to_copy > 0) {
@@ -594,8 +626,15 @@ class MicroServer::Impl {
   }
 
   void EmitWriteError(BufferWriteStream* response,
+                      const base::BufferWriteStream* response_buffer_stream,
                       Register error_reg, uint32_t error) {
     if (!response) { return; }
+    // A response is emitted per error.  Stop emitting once the
+    // response buffer can no longer hold one.
+    if (!ResponseFits(response_buffer_stream,
+                      GetErrorSize(error_reg, error))) {
+      return;
+    }
     response->WriteVaruint(static_cast<uint8_t>(Subframe::kWriteError));
     response->WriteVaruint(error_reg);
     response->WriteVaruint(error);
@@ -629,26 +668,16 @@ class MicroServer::Impl {
       if (!maybe_value) { return kMalformed; }
 
       if (server_) {
-        // A response is emitted per error.  Stop emitting once the
-        // response buffer no longer has worst-case headroom; we still
-        // consume the remaining values from the request to keep the
-        // read-side cursor in sync.
-        const bool response_full =
-            response && response_buffer_stream &&
-            response_buffer_stream->remaining() < kResponseTailReserve;
-        if (response_full) { stats_.response_buffer_full++; }
         const auto write_action = server_->Write(current_register, *maybe_value);
         switch (write_action) {
           case Server::kUnknownRegister: {
-            if (!response_full) {
-              EmitWriteError(response, current_register, 1);
-            }
+            EmitWriteError(response, response_buffer_stream,
+                           current_register, 1);
             break;
           }
           case Server::kNotWriteable: {
-            if (!response_full) {
-              EmitWriteError(response, current_register, 2);
-            }
+            EmitWriteError(response, response_buffer_stream,
+                           current_register, 2);
             break;
           }
           case Server::kDiscardRemaining: {
@@ -678,8 +707,12 @@ class MicroServer::Impl {
   }
 
   void EmitReadError(BufferWriteStream* response,
+                     const base::BufferWriteStream* response_buffer_stream,
                      uint32_t reg,
                      uint32_t error) {
+    if (!ResponseFits(response_buffer_stream, GetErrorSize(reg, error))) {
+      return;
+    }
     response->WriteVaruint(static_cast<uint8_t>(Subframe::kReadError));
     response->WriteVaruint(reg);
     response->WriteVaruint(error);
@@ -691,7 +724,7 @@ class MicroServer::Impl {
     if (read_result.index() == 0) {
       EmitReadResult(response, reg, std::get<0>(read_result));
     } else {
-      EmitReadError(response, reg, std::get<uint32_t>(read_result));
+      EmitReadError(response, nullptr, reg, std::get<uint32_t>(read_result));
     }
   }
 
@@ -713,15 +746,6 @@ class MicroServer::Impl {
     const auto start_register = str.ReadVaruint();
     if (!start_register) { return true; }
 
-    // If the response buffer no longer has worst-case headroom for
-    // even an error, drop this read entirely rather than scribble
-    // past the end.
-    if (response_buffer_stream &&
-        response_buffer_stream->remaining() < kResponseTailReserve) {
-      stats_.response_buffer_full++;
-      return false;
-    }
-
     // Bytes written per emitted register, matching response->Write()
     // below.
     const std::streamsize value_size =
@@ -732,21 +756,28 @@ class MicroServer::Impl {
 
     // The successful reply emits a fixed-shape subframe — header
     // varuints plus N values — so the entire size is known here.
-    // Bail out before writing anything if it would not fit (possibly
-    // because the BufferWriteStream view was capped to the
-    // transport's max_size in ProcessFrame).  Without this guard, the
-    // BufferWriteStream specializations in multiplex/stream.h write
-    // the payload before checking bounds, so an overrun would corrupt
-    // memory before any assert fires.
+    // Report an error instead of writing anything if it would not
+    // fit (possibly because the BufferWriteStream view was capped to
+    // the transport's max_size in ProcessFrame).  Without this guard,
+    // the BufferWriteStream specializations in multiplex/stream.h
+    // write the payload before checking bounds, so an overrun would
+    // corrupt memory before any assert fires.  The register count is
+    // bounded first, so that a huge one cannot wrap the size
+    // calculation back into range.
+    const std::streamsize response_remaining =
+        response_buffer_stream ? response_buffer_stream->remaining() : 0;
+    const bool count_fits =
+        *num_registers <= static_cast<uint32_t>(response_remaining);
     const std::streamsize reply_size =
         1  // subframe_id always < 128
         + ((encoded_length == 0) ? GetVaruintSize(*num_registers) : 0)
         + GetVaruintSize(*start_register)
-        + static_cast<std::streamsize>(*num_registers) * value_size;
+        + (count_fits ?
+           static_cast<std::streamsize>(*num_registers) * value_size : 0);
     if (response_buffer_stream &&
-        response_buffer_stream->remaining() < reply_size) {
-      EmitReadError(response, *start_register, 2);
+        (!count_fits || response_remaining < reply_size)) {
       stats_.response_buffer_full++;
+      EmitReadError(response, response_buffer_stream, *start_register, 2);
       return false;
     }
 
@@ -777,7 +808,7 @@ class MicroServer::Impl {
         // Nope, an error.  Pretend we wrote nothing, and instead emit
         // the read error we got back.
         response->base()->reset(start);
-        EmitReadError(response, current_register,
+        EmitReadError(response, response_buffer_stream, current_register,
                       std::get<uint32_t>(read_result));
         return true;
       }
