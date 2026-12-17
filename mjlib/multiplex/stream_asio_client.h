@@ -43,6 +43,11 @@ class StreamAsioClient : public AsioClient {
     Options() {}
   };
   StreamAsioClient(FrameStream*, const Options& = Options());
+
+  /// This may be destroyed while operations are outstanding, including
+  /// those on tunnels.  Their handlers will be invoked with
+  /// boost::asio::error::operation_aborted.  Any tunnels which remain
+  /// report the same error for all further operations.
   ~StreamAsioClient();
 
   void AsyncTransmit(const Request*,
@@ -58,7 +63,7 @@ class StreamAsioClient : public AsioClient {
 
  private:
   class Impl;
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }

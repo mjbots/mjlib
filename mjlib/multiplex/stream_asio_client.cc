@@ -14,7 +14,11 @@
 
 #include "mjlib/multiplex/stream_asio_client.h"
 
+#include <algorithm>
 #include <functional>
+#include <memory>
+#include <optional>
+#include <vector>
 
 #include <boost/asio/post.hpp>
 #include <boost/asio/write.hpp>
@@ -42,23 +46,84 @@ uint32_t u32(T value) {
   return static_cast<uint32_t>(value);
 }
 
+// For both of these, when canceled is set, the handler has already
+// been invoked and the buffers may no longer be valid.
 struct ReadContext {
   io::ReadHandler handler;
   io::MutableBufferSequence buffers;
   bool canceled = false;
   size_t bytes_read = 0;
 };
+
+struct WriteContext {
+  io::WriteHandler handler;
+  io::ConstBufferSequence buffers;
+  bool canceled = false;
+};
 }
 
-class StreamAsioClient::Impl {
+// The frame stream can hold on to our handlers and frames after the
+// client has been destroyed.  Thus anything given to it shares
+// ownership of this class.  When the client is destroyed, Close()
+// aborts everything outstanding, after which any handlers that do get
+// invoked must do nothing.  In particular, the frame stream itself may
+// no longer exist.
+//
+// Commands given to 'lock_' can safely use a raw 'this', because they
+// and their handlers are never invoked after it is destroyed.
+class StreamAsioClient::Impl
+    : public std::enable_shared_from_this<StreamAsioClient::Impl> {
  public:
   Impl(FrameStream* frame_stream, const Options& options)
       : options_(options),
-        frame_stream_(*frame_stream) {}
+        frame_stream_(*frame_stream) {
+    lock_.emplace(executor_);
+  }
+
+  void Close() {
+    closed_ = true;
+
+    const auto transactions = std::move(transactions_);
+    transactions_.clear();
+    for (auto& transaction : transactions) {
+      boost::asio::post(
+          executor_,
+          std::bind(std::move(*transaction),
+                    boost::asio::error::operation_aborted));
+      *transaction = {};
+    }
+
+    for (auto& weak_tunnel : tunnels_) {
+      if (auto tunnel = weak_tunnel.lock()) { tunnel->cancel(); }
+    }
+
+    // The commands hold references to tunnels, which in turn refer to
+    // us.
+    lock_.reset();
+  }
 
   void AsyncTransmit(const Request* request,
                      Reply* reply,
-                     io::ErrorCallback handler) {
+                     io::ErrorCallback user_handler) {
+    // Keep track of the user's handler, so that it can be aborted if
+    // we are destroyed first.
+    auto transaction =
+        std::make_shared<io::ErrorCallback>(std::move(user_handler));
+    transactions_.push_back(transaction);
+
+    auto handler = [weak = weak_from_this(), transaction](
+        const base::error_code& ec) {
+      auto self = weak.lock();
+      if (!self || self->closed_) { return; }
+
+      auto& transactions = self->transactions_;
+      transactions.erase(
+          std::remove(transactions.begin(), transactions.end(), transaction),
+          transactions.end());
+
+      (*transaction)(ec);
+    };
+
     // If any of the requests need a response, then execute them one
     // after the other sequentially.
     const bool any_replies = [&]() {
@@ -75,7 +140,7 @@ class StreamAsioClient::Impl {
     } else {
       // No replies, we can just send this out as one big block with
       // no reads whatsoever.
-      lock_.Invoke([this, request](io::ErrorCallback handler_in) mutable {
+      lock_->Invoke([this, request](io::ErrorCallback handler_in) mutable {
           tx_frames_.resize(request->size());
           tx_frame_ptrs_.clear();
 
@@ -88,7 +153,12 @@ class StreamAsioClient::Impl {
             tx_frame_ptrs_.push_back(&tx_frames_[i]);
           }
 
-          frame_stream_.AsyncWriteMultiple(tx_frame_ptrs_, std::move(handler_in));
+          frame_stream_.AsyncWriteMultiple(
+              tx_frame_ptrs_,
+              [self=shared_from_this(), handler_in=std::move(handler_in)](
+                  const auto& ec) mutable {
+                handler_in(ec);
+              });
       },
       std::move(handler));
     }
@@ -123,7 +193,7 @@ class StreamAsioClient::Impl {
 
   void AsyncRegister(const IdRequest& request, Reply* reply,
                      io::ErrorCallback handler) {
-    lock_.Invoke([this, request, reply](io::ErrorCallback handler_in) mutable {
+    lock_->Invoke([this, request, reply](io::ErrorCallback handler_in) mutable {
         tx_frame_.source_id = this->options_.source_id;
         tx_frame_.dest_id = request.id;
         const bool request_reply = request.request.request_reply();
@@ -132,9 +202,9 @@ class StreamAsioClient::Impl {
 
         frame_stream_.AsyncWrite(
             &tx_frame_,
-            [this, handler_in=std::move(handler_in), reply, request_reply](
-                const auto& ec) mutable {
-              this->HandleSingleWrite(
+            [self=shared_from_this(), handler_in=std::move(handler_in),
+             reply, request_reply](const auto& ec) mutable {
+              self->HandleSingleWrite(
                   ec, std::move(handler_in), reply, request_reply);
             });
       },
@@ -145,6 +215,8 @@ class StreamAsioClient::Impl {
                          io::ErrorCallback handler,
                          Reply* reply,
                          bool request_reply) {
+    if (closed_) { return; }
+
     if (!request_reply) {
       boost::asio::post(
           executor_,
@@ -156,14 +228,17 @@ class StreamAsioClient::Impl {
 
     frame_stream_.AsyncRead(
         &rx_frame_, kDefaultTimeout,
-        [this, reply, handler=std::move(handler)](const auto& ec) mutable {
-          this->HandleRead(ec, reply, std::move(handler));
+        [self=shared_from_this(), reply, handler=std::move(handler)](
+            const auto& ec) mutable {
+          self->HandleRead(ec, reply, std::move(handler));
         });
   }
 
 
   void HandleRead(const base::error_code& ec, Reply* reply,
                   io::ErrorCallback handler) {
+    if (closed_) { return; }
+
     // If we got a timeout, report that upstream.
     if (ec == boost::asio::error::operation_aborted) {
       boost::asio::post(
@@ -179,8 +254,9 @@ class StreamAsioClient::Impl {
         rx_frame_.dest_id != tx_frame_.source_id) {
       frame_stream_.AsyncRead(
           &rx_frame_, kDefaultTimeout,
-          [this, reply, handler=std::move(handler)](const auto& ec) mutable {
-            this->HandleRead(ec, reply, std::move(handler));
+          [self=shared_from_this(), reply, handler=std::move(handler)](
+              const auto& ec) mutable {
+            self->HandleRead(ec, reply, std::move(handler));
           });
       return;
     }
@@ -203,16 +279,24 @@ class StreamAsioClient::Impl {
 
   io::SharedStream MakeTunnel(uint8_t id, uint32_t channel,
                               const TunnelOptions& options) {
-    return std::make_shared<TunnelHolder>(this, id, channel, options);
+    tunnels_.erase(
+        std::remove_if(tunnels_.begin(), tunnels_.end(),
+                       [](const auto& weak) { return weak.expired(); }),
+        tunnels_.end());
+
+    auto tunnel = std::make_shared<Tunnel>(
+        shared_from_this(), id, channel, options);
+    tunnels_.push_back(tunnel);
+    return std::make_shared<TunnelHolder>(tunnel);
   }
 
  private:
   class Tunnel : public io::AsyncStream,
                  public std::enable_shared_from_this<Tunnel> {
    public:
-    Tunnel(Impl* parent, uint8_t id, uint32_t channel,
+    Tunnel(std::shared_ptr<Impl> parent, uint8_t id, uint32_t channel,
            const TunnelOptions& options)
-        : parent_(parent),
+        : parent_(std::move(parent)),
           id_(id),
           channel_(channel),
           options_(options) {}
@@ -231,6 +315,11 @@ class StreamAsioClient::Impl {
         return;
       }
 
+      if (parent_->closed_) {
+        PostAborted(&handler);
+        return;
+      }
+
       auto ctx = std::make_shared<ReadContext>();
       ctx->handler = std::move(handler);
       ctx->buffers = std::move(buffers);
@@ -241,15 +330,16 @@ class StreamAsioClient::Impl {
       // this ever be more clear if we could express it with
       // coroutines.
 
-      read_nonce_ = parent_->lock_.Invoke(
+      read_nonce_ = parent_->lock_->Invoke(
           [self=shared_from_this(), ctx](io::SizeCallback handler) mutable {
-            self->read_nonce_ = {};
-
             // Have we been canceled?
             if (ctx->canceled) {
-              ctx->handler(boost::asio::error::operation_aborted, 0);
+              // We still need to release the lock.
+              handler(boost::asio::error::operation_aborted, 0);
               return;
             }
+
+            self->read_nonce_ = {};
 
             self->MakeFrame(boost::asio::buffer("", 0), 0, true);
 
@@ -266,7 +356,7 @@ class StreamAsioClient::Impl {
 
     void async_write_some(io::ConstBufferSequence buffers,
                           io::WriteHandler handler) override {
-      MJ_ASSERT(!write_handler_);
+      MJ_ASSERT(!write_context_);
 
       if (boost::asio::buffer_size(buffers) == 0) {
         boost::asio::post(
@@ -275,11 +365,27 @@ class StreamAsioClient::Impl {
         return;
       }
 
-      write_handler_ = std::move(handler);
-      write_nonce_ = parent_->lock_.Invoke(
-          [self=shared_from_this(), buffers](
+      if (parent_->closed_) {
+        PostAborted(&handler);
+        return;
+      }
+
+      auto ctx = std::make_shared<WriteContext>();
+      ctx->handler = std::move(handler);
+      ctx->buffers = std::move(buffers);
+      write_context_ = ctx;
+
+      write_nonce_ = parent_->lock_->Invoke(
+          [self=shared_from_this(), ctx](
               io::WriteHandler inner_handler) mutable {
-            auto size = boost::asio::buffer_size(buffers);
+            // Have we been canceled?
+            if (ctx->canceled) {
+              // We still need to release the lock.
+              inner_handler(boost::asio::error::operation_aborted, 0);
+              return;
+            }
+
+            auto size = boost::asio::buffer_size(ctx->buffers);
             if (self->parent_->stream_properties_.max_size >= 0) {
               const int kVarUintSize = 1;
               const int kNeededOverhead = 3 * kVarUintSize;
@@ -290,11 +396,11 @@ class StreamAsioClient::Impl {
                   size, self->parent_->stream_properties_.max_size -
                   kNeededOverhead);
             }
-            self->MakeFrame(buffers, size, false);
+            self->MakeFrame(ctx->buffers, size, false);
 
             self->parent_->frame_stream_.AsyncWrite(
                 &self->parent_->tx_frame_,
-                [inner_handler = std::move(inner_handler), size](
+                [self, inner_handler = std::move(inner_handler), size](
                     auto&& ec) mutable {
                   if (ec) {
                     inner_handler(ec, 0);
@@ -303,21 +409,12 @@ class StreamAsioClient::Impl {
                   }
                 });
           },
-          [this](auto&& _1, auto&& _2) {
-            auto copy = std::move(this->write_handler_);
-            this->write_handler_ = {};
-            this->write_nonce_ = {};
-            // cancel() may have already moved the handler out and
-            // signalled completion; don't invoke an empty
-            // unique_function (would throw bad_function_call).
-            if (copy) {
-              if (this->write_canceled_) {
-                copy(boost::asio::error::operation_aborted, 0);
-              } else {
-                copy(_1, _2);
-              }
-            }
-            this->write_canceled_ = false;
+          [self=shared_from_this(), ctx](auto&& ec, auto&& size) {
+            if (ctx->canceled) { return; }
+
+            self->write_context_ = {};
+            self->write_nonce_ = {};
+            ctx->handler(ec, size);
           });
     }
 
@@ -326,52 +423,42 @@ class StreamAsioClient::Impl {
     }
 
     void cancel() override {
+      // Any command which has not been started is removed.  For one
+      // which has, the remaining steps will see that the context was
+      // canceled, and do nothing but release the lock.
       if (read_context_) {
         read_context_->canceled = true;
-      }
-
-      // See if we have yet to be executed at all.
-      if (parent_->lock_.remove(read_nonce_)) {
+        PostAborted(&read_context_->handler);
+        read_context_ = {};
+        if (parent_->lock_) { parent_->lock_->remove(read_nonce_); }
         read_nonce_ = {};
-        MJ_ASSERT(read_context_);
-        boost::asio::post(
-            get_executor(),
-            std::bind(std::move(read_context_->handler),
-                      boost::asio::error::operation_aborted, 0));
+        poll_timer_.cancel();
       }
 
-      // Canceling the timer (or having its callback already enqueued
-      // with the context->canceled set), will result in our read
-      // handler being invoked with the 'operation_aborted' error
-      // code.
-      poll_timer_.cancel();
-      read_context_ = {};
-
-      if (parent_->lock_.remove(write_nonce_)) {
-        // The write was still queued.  Synthesise the
-        // operation_aborted completion ourselves and clear the
-        // handler — the cancel-stub will never run for this nonce.
-        boost::asio::post(
-            get_executor(),
-            std::bind(std::move(write_handler_),
-                      boost::asio::error::operation_aborted, 0));
-        write_handler_ = {};
-      } else if (write_handler_) {
-        // The write is already in flight; let the cancel-stub run,
-        // but flag it so the user sees operation_aborted instead of
-        // the eventual real completion.  Keep write_handler_ alive
-        // for the stub to consume.
-        write_canceled_ = true;
+      if (write_context_) {
+        write_context_->canceled = true;
+        PostAborted(&write_context_->handler);
+        write_context_ = {};
+        if (parent_->lock_) { parent_->lock_->remove(write_nonce_); }
+        write_nonce_ = {};
       }
-
-      read_nonce_ = {};
-      write_nonce_ = {};
     }
 
    private:
+    template <typename Handler>
+    void PostAborted(Handler* handler) {
+      boost::asio::post(
+          get_executor(),
+          std::bind(std::move(*handler),
+                    boost::asio::error::operation_aborted, 0));
+      *handler = {};
+    }
+
     void HandleRequestRead(const base::error_code& ec,
                            io::SizeCallback callback,
                            std::shared_ptr<ReadContext> ctx) {
+      if (parent_->closed_) { return; }
+
       base::FailIf(ec);
 
       // If we have been canceled here, just keep going because we
@@ -511,13 +598,7 @@ class StreamAsioClient::Impl {
 
     void MaybeRetry(const base::error_code& ec, size_t,
                     std::shared_ptr<ReadContext> ctx) {
-      if (ctx->canceled) {
-        boost::asio::post(
-            parent_->executor_,
-            std::bind(std::move(ctx->handler),
-                      boost::asio::error::operation_aborted, 0));
-        return;
-      }
+      if (ctx->canceled) { return; }
 
       base::FailIf(ec);
 
@@ -536,13 +617,7 @@ class StreamAsioClient::Impl {
       poll_timer_.expires_from_now(options_.poll_rate);
       poll_timer_.async_wait(
           [self = shared_from_this(), ctx](auto&& ec) {
-            if (ctx->canceled) {
-              boost::asio::post(
-                  self->get_executor(),
-                  std::bind(std::move(ctx->handler),
-                            boost::asio::error::operation_aborted, 0));
-              return;
-            }
+            if (ctx->canceled) { return; }
             base::FailIf(ec);
 
             auto copy = std::move(ctx->handler);
@@ -552,7 +627,7 @@ class StreamAsioClient::Impl {
           });
     }
 
-    Impl* const parent_;
+    const std::shared_ptr<Impl> parent_;
     const uint8_t id_;
     const uint32_t channel_;
     const TunnelOptions options_;
@@ -562,16 +637,13 @@ class StreamAsioClient::Impl {
 
     io::ExclusiveCommand::Nonce read_nonce_;
     io::ExclusiveCommand::Nonce write_nonce_;
-    io::WriteHandler write_handler_;
-    bool write_canceled_ = false;
     std::shared_ptr<ReadContext> read_context_;
+    std::shared_ptr<WriteContext> write_context_;
   };
 
   class TunnelHolder : public io::AsyncStream {
    public:
-    TunnelHolder(Impl* parent, uint8_t id, uint32_t channel,
-                 const TunnelOptions& options)
-        : impl_(std::make_shared<Tunnel>(parent, id, channel, options)) {}
+    TunnelHolder(std::shared_ptr<Tunnel> impl) : impl_(std::move(impl)) {}
 
     ~TunnelHolder() {
       cancel();
@@ -604,7 +676,13 @@ class StreamAsioClient::Impl {
   const FrameStream::Properties stream_properties_{frame_stream_.properties()};
   boost::asio::any_io_executor executor_{frame_stream_.get_executor()};
 
-  io::ExclusiveCommand lock_{executor_};
+  // This is only empty once we are closed.
+  std::optional<io::ExclusiveCommand> lock_;
+  bool closed_ = false;
+
+  // The user's handler for each outstanding AsyncTransmit.
+  std::vector<std::shared_ptr<io::ErrorCallback>> transactions_;
+  std::vector<std::weak_ptr<Tunnel>> tunnels_;
 
   Frame rx_frame_;
   Frame tx_frame_;
@@ -614,9 +692,11 @@ class StreamAsioClient::Impl {
 };
 
 StreamAsioClient::StreamAsioClient(FrameStream* stream, const Options& options)
-    : impl_(std::make_unique<Impl>(stream, options)) {}
+    : impl_(std::make_shared<Impl>(stream, options)) {}
 
-StreamAsioClient::~StreamAsioClient() {}
+StreamAsioClient::~StreamAsioClient() {
+  impl_->Close();
+}
 
 void StreamAsioClient::AsyncTransmit(
     const Request* request,

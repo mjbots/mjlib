@@ -14,6 +14,8 @@
 
 #include "mjlib/multiplex/stream_asio_client.h"
 
+#include <optional>
+
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/test/auto_unit_test.hpp>
@@ -453,4 +455,263 @@ BOOST_FIXTURE_TEST_CASE(StreamAsioClientTunnelReadFlushRace, Fixture) {
              std::string("\x54\xab\x80\x02\x03\x40\x03\x00\x96\x38"
                          "\x54\xab\x80\x02\x03\x40\x04\x00\x01\xa1",
                          20));
+}
+
+BOOST_FIXTURE_TEST_CASE(StreamAsioClientTunnelReadCancelBeforeStart, Fixture) {
+  // Canceling a read whose command had been dispatched, but not yet
+  // run, used to leave the client locked forever.
+  auto tunnel = dut.MakeTunnel(2, 3);
+
+  char buf[10] = {};
+  int read_done = 0;
+  tunnel->async_read_some(
+      boost::asio::buffer(buf),
+      [&](auto&& ec, size_t) {
+        BOOST_TEST((ec == boost::asio::error::operation_aborted));
+        read_done++;
+      });
+  tunnel->cancel();
+  Poll();
+  BOOST_TEST(read_done == 1);
+  BOOST_TEST(server_reader.data().empty());
+
+  mp::RegisterRequest to_send;
+  to_send.WriteSingle(1, static_cast<int8_t>(10));
+  AsyncRegister(to_send);
+  Poll();
+  BOOST_TEST(register_done == 1);
+}
+
+namespace {
+/// Allows the client to be destroyed before anything else.
+struct DestroyFixture {
+  struct Result {
+    int count = 0;
+    base::error_code ec;
+
+    bool aborted() const {
+      return count == 1 && ec == boost::asio::error::operation_aborted;
+    }
+  };
+
+  DestroyFixture() {
+    frame_stream.emplace(
+        executor, mp::Rs485FrameStream::Options(), client_side.get());
+    dut.emplace(&*frame_stream);
+
+    mp::RegisterRequest read;
+    read.ReadSingle(3, 0);
+    // Have more than one, to exercise sequencing.
+    read_request = {{2, read}, {2, read}};
+
+    mp::RegisterRequest write;
+    write.WriteSingle(1, static_cast<int8_t>(10));
+    write_request = {{2, write}, {3, write}};
+  }
+
+  void Poll() {
+    context.poll();
+    context.restart();
+  }
+
+  void Transmit(const mp::AsioClient::Request* request, Result* result) {
+    dut->AsyncTransmit(
+        request, &reply, [result](const base::error_code& ec) {
+          result->count++;
+          result->ec = ec;
+        });
+  }
+
+  void Read(io::AsyncStream* tunnel, Result* result) {
+    tunnel->async_read_some(
+        boost::asio::buffer(buf),
+        [result](const base::error_code& ec, size_t) {
+          result->count++;
+          result->ec = ec;
+        });
+  }
+
+  void Write(io::AsyncStream* tunnel, Result* result) {
+    tunnel->async_write_some(
+        boost::asio::buffer("hello", 5),
+        [result](const base::error_code& ec, size_t) {
+          result->count++;
+          result->ec = ec;
+        });
+  }
+
+  void WriteFromServer(const std::string& data) {
+    boost::asio::async_write(
+        *server_side, boost::asio::buffer(data),
+        [&](auto&& ec, size_t) { base::FailIf(ec); });
+    Poll();
+  }
+
+  void AdvanceTime() {
+    debug_service->SetTime(
+        debug_service->now() + boost::posix_time::milliseconds(100));
+    Poll();
+  }
+
+  const std::string kRegisterReply{
+    "\x54\xab\x02\x00\x03\x21\x03\x04\xaa\xcf", 10};
+  const std::string kTunnelReply{
+    "\x54\xab\x02\x00\x05\x41\x03\x02\x61\x62\xa8\x40", 12};
+
+  boost::asio::io_context context;
+  boost::asio::any_io_executor executor{context.get_executor()};
+  io::DebugDeadlineService* const debug_service{
+    io::DebugDeadlineService::Install(context)};
+  io::StreamPipeFactory pipe_factory{executor};
+  io::SharedStream client_side{pipe_factory.GetStream("", 1)};
+  io::SharedStream server_side{pipe_factory.GetStream("", 0)};
+  io::test::Reader server_reader{server_side.get()};
+  std::optional<mp::Rs485FrameStream> frame_stream;
+  std::optional<StreamAsioClient> dut;
+
+  mp::AsioClient::Request read_request;
+  mp::AsioClient::Request write_request;
+  mp::AsioClient::Reply reply;
+
+  // Exactly the size of the data in kTunnelReply, so that tunnel reads
+  // do not try to flush any subsequent frames.
+  char buf[2] = {};
+};
+}
+
+BOOST_FIXTURE_TEST_CASE(StreamAsioClientDestroyBeforeStart, DestroyFixture) {
+  Result read, write;
+  Transmit(&read_request, &read);
+  Transmit(&write_request, &write);
+  dut.reset();
+  Poll();
+  BOOST_TEST(read.aborted());
+  BOOST_TEST(write.aborted());
+  BOOST_TEST(server_reader.data().empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(StreamAsioClientDestroyDuringReply, DestroyFixture) {
+  Result active, queued;
+  Transmit(&read_request, &active);
+  Transmit(&write_request, &queued);
+  Poll();
+  BOOST_TEST(active.count == 0);
+  BOOST_TEST(queued.count == 0);
+
+  dut.reset();
+  Poll();
+  BOOST_TEST(active.aborted());
+  BOOST_TEST(queued.aborted());
+
+  // The frame stream still has a read outstanding.
+  WriteFromServer(kRegisterReply);
+  AdvanceTime();
+  BOOST_TEST(active.count == 1);
+  BOOST_TEST(queued.count == 1);
+  BOOST_TEST(reply.empty());
+}
+
+BOOST_AUTO_TEST_CASE(StreamAsioClientDestroyEachStep) {
+  // Destroy after every possible number of handlers have run, both
+  // with and without the frame stream going away too.
+  for (int steps = 0; steps < 60; steps++) {
+    for (const bool destroy_frame_stream : {false, true}) {
+      DestroyFixture f;
+      DestroyFixture::Result read, write, tunnel_read, tunnel_write;
+      f.Transmit(&f.write_request, &write);
+      f.Transmit(&f.read_request, &read);
+      auto tunnel = f.dut->MakeTunnel(2, 3);
+      f.Read(tunnel.get(), &tunnel_read);
+      f.Write(tunnel.get(), &tunnel_write);
+
+      // The second register read is queued after the tunnel operations.
+      const std::string replies =
+          f.kRegisterReply + f.kTunnelReply + f.kRegisterReply;
+      boost::asio::async_write(
+          *f.server_side, boost::asio::buffer(replies),
+          [&](auto&& ec, size_t) { base::FailIf(ec); });
+
+      for (int i = 0; i < steps; i++) {
+        f.context.poll_one();
+        f.context.restart();
+      }
+
+      f.dut.reset();
+      if (destroy_frame_stream) { f.frame_stream.reset(); }
+      f.Poll();
+      f.AdvanceTime();
+
+      BOOST_TEST(read.count == 1);
+      BOOST_TEST(write.count == 1);
+      BOOST_TEST(tunnel_read.count == 1);
+      BOOST_TEST(tunnel_write.count == 1);
+
+      // Make sure that we covered everything up to completion.
+      if (steps == 0) { BOOST_TEST(write.aborted()); }
+      if (steps == 59) {
+        BOOST_TEST(!write.ec);
+        BOOST_TEST(!read.ec);
+        BOOST_TEST(!tunnel_read.ec);
+        BOOST_TEST(!tunnel_write.ec);
+      }
+    }
+  }
+}
+
+BOOST_FIXTURE_TEST_CASE(StreamAsioClientDestroyInCallback, DestroyFixture) {
+  int done = 0;
+  dut->AsyncTransmit(
+      &write_request, nullptr, [&](const base::error_code& ec) {
+        base::FailIf(ec);
+        done++;
+        dut.reset();
+      });
+  Poll();
+  BOOST_TEST(done == 1);
+}
+
+BOOST_FIXTURE_TEST_CASE(StreamAsioClientDestroyWithTunnel, DestroyFixture) {
+  auto active = dut->MakeTunnel(2, 3);
+  auto queued = dut->MakeTunnel(2, 4);
+  Result active_read, queued_read, queued_write;
+  Read(active.get(), &active_read);
+  Read(queued.get(), &queued_read);
+  Write(queued.get(), &queued_write);
+  Poll();
+  BOOST_TEST(active_read.count == 0);
+
+  dut.reset();
+  Poll();
+  BOOST_TEST(active_read.aborted());
+  BOOST_TEST(queued_read.aborted());
+  BOOST_TEST(queued_write.aborted());
+
+  WriteFromServer(kTunnelReply);
+  AdvanceTime();
+  BOOST_TEST(active_read.count == 1);
+  BOOST_TEST(buf[0] == 0);
+
+  // The tunnel can still be used, although everything fails.
+  Result late_read, late_write;
+  Read(active.get(), &late_read);
+  Write(active.get(), &late_write);
+  active->cancel();
+  Poll();
+  BOOST_TEST(late_read.aborted());
+  BOOST_TEST(late_write.aborted());
+}
+
+BOOST_FIXTURE_TEST_CASE(StreamAsioClientDestroyDuringPollWait, DestroyFixture) {
+  auto tunnel = dut->MakeTunnel(2, 3);
+  Result read;
+  Read(tunnel.get(), &read);
+  Poll();
+  // Time out the response, which leaves us waiting to poll again.
+  AdvanceTime();
+  BOOST_TEST(read.count == 0);
+
+  dut.reset();
+  Poll();
+  AdvanceTime();
+  BOOST_TEST(read.aborted());
 }
