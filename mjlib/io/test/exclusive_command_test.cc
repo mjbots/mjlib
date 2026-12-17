@@ -14,6 +14,8 @@
 
 #include "mjlib/io/exclusive_command.h"
 
+#include <optional>
+
 #include <boost/asio/io_context.hpp>
 #include <boost/test/auto_unit_test.hpp>
 
@@ -159,4 +161,41 @@ BOOST_AUTO_TEST_CASE(ExclusiveCommandMoveOnly) {
   };
 
   dut.Invoke(std::move(cmd1), std::move(hnd1));
+}
+
+BOOST_AUTO_TEST_CASE(ExclusiveCommandDestroy) {
+  boost::asio::io_context context;
+  using Callback = io::VoidCallback;
+
+  // Try destroying it before the command is started, while it is
+  // running, and after it has completed.
+  for (int stage = 0; stage < 3; stage++) {
+    std::optional<ExclusiveCommand> dut;
+    dut.emplace(context.get_executor());
+
+    int started = 0;
+    int done = 0;
+    Callback callback;
+    dut->Invoke(
+        [&](Callback done_callback) {
+          started++;
+          callback = std::move(done_callback);
+        },
+        [&]() { done++; });
+
+    if (stage >= 1) {
+      context.poll();
+      context.restart();
+    }
+    if (stage >= 2) { callback(); }
+
+    dut.reset();
+
+    if (stage == 1) { callback(); }
+    context.poll();
+    context.restart();
+
+    BOOST_TEST(started == (stage >= 1 ? 1 : 0));
+    BOOST_TEST(done == (stage >= 2 ? 1 : 0));
+  }
 }

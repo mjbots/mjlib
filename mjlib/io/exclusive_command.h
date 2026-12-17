@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <deque>
 #include <memory>
 
@@ -28,6 +29,10 @@ namespace io {
 
 /// Ensure that only one command is outstanding at a single time.
 /// This is effectively a mutex in the asio callback world.
+///
+/// This may be destroyed at any time.  After that, no command will be
+/// started, and completing one which was already started does nothing:
+/// its handler will not be invoked.
 class ExclusiveCommand : boost::noncopyable {
  public:
   ExclusiveCommand(const boost::asio::any_io_executor& executor)
@@ -49,7 +54,7 @@ class ExclusiveCommand : boost::noncopyable {
   template <typename Command, typename Handler>
   Nonce Invoke(Command command, Handler handler) {
     auto ptr = std::make_shared<Concrete<Command, Handler>>(
-        this, std::move(command), std::move(handler));
+        this, alive_, std::move(command), std::move(handler));
     queued_.push_back(ptr);
     MaybeStart();
     return ptr;
@@ -84,12 +89,16 @@ class ExclusiveCommand : boost::noncopyable {
   }
 
   template <typename Command, typename Handler>
-  class Concrete : public Base {
+  class Concrete
+      : public Base,
+        public std::enable_shared_from_this<Concrete<Command, Handler>> {
    public:
     Concrete(ExclusiveCommand* parent,
+             std::weak_ptr<bool> parent_alive,
              Command command,
              Handler handler)
         : parent_(parent),
+          parent_alive_(std::move(parent_alive)),
           command_(std::move(command)),
           handler_(std::move(handler)) {
     }
@@ -97,30 +106,43 @@ class ExclusiveCommand : boost::noncopyable {
     ~Concrete() override {}
 
     void Invoke() override {
-      command_(HandlerWrapper(this));
+      if (parent_alive_.expired()) { return; }
+      command_(HandlerWrapper(this->weak_from_this()));
     }
 
    private:
     class HandlerWrapper {
      public:
-      HandlerWrapper(Concrete* concrete) : concrete_(concrete) {}
+      HandlerWrapper(std::weak_ptr<Concrete> concrete)
+          : concrete_(std::move(concrete)) {}
 
       template <typename... Args>
       void operator()(Args&&... args) {
-        concrete_->handler_(std::forward<Args>(args)...);
+        const auto concrete = concrete_.lock();
+        if (!concrete || concrete->parent_alive_.expired()) { return; }
 
-        MJ_ASSERT(concrete_->parent_->waiting_);
+        concrete->handler_(std::forward<Args>(args)...);
+
+        // The handler may have destroyed our parent.
+        if (concrete->parent_alive_.expired()) { return; }
+
+        auto* const parent = concrete->parent_;
+        MJ_ASSERT(parent->waiting_);
         boost::asio::post(
-            concrete_->parent_->get_executor(),
-            std::bind(&ExclusiveCommand::ItemDone, concrete_->parent_));
+            parent->get_executor(),
+            [parent, alive = concrete->parent_alive_]() {
+              if (alive.expired()) { return; }
+              parent->ItemDone();
+            });
       }
 
      private:
-      Concrete* const concrete_;
+      std::weak_ptr<Concrete> concrete_;
     };
 
     bool called_ = false;
     ExclusiveCommand* const parent_;
+    const std::weak_ptr<bool> parent_alive_;
     Command command_;
     Handler handler_;
   };
@@ -128,6 +150,10 @@ class ExclusiveCommand : boost::noncopyable {
   boost::asio::any_io_executor executor_;
   std::shared_ptr<Base> waiting_;
   std::deque<std::shared_ptr<Base>> queued_;
+
+  // Lifetime guard.  This must be last, so that it is destroyed
+  // first.
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 }
 }
