@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include <boost/asio/any_io_executor.hpp>
@@ -38,6 +39,10 @@ class Rs485FrameStream : public FrameStream {
 
   Rs485FrameStream(const boost::asio::any_io_executor&, const Options&,
                    io::AsyncStream*);
+
+  /// This may be destroyed while operations are outstanding.  The
+  /// callback of a pending read will then never be invoked, unless
+  /// cancel() was called first.
   ~Rs485FrameStream() override;
 
   Properties properties() const override;
@@ -60,7 +65,7 @@ class Rs485FrameStream : public FrameStream {
 
  private:
   class Impl;
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }

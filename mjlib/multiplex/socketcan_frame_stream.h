@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include <boost/asio/any_io_executor.hpp>
@@ -42,6 +43,9 @@ class SocketcanFrameStream : public FrameStream {
   };
 
   SocketcanFrameStream(const boost::asio::any_io_executor&, const Options&);
+
+  /// This may be destroyed while operations are outstanding.  The
+  /// callback of a pending read will then never be invoked.
   ~SocketcanFrameStream() override;
 
   Properties properties() const override;
@@ -64,7 +68,7 @@ class SocketcanFrameStream : public FrameStream {
 
  private:
   class Impl;
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }

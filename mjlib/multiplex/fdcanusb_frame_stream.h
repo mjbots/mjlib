@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include <boost/asio/any_io_executor.hpp>
@@ -38,6 +39,9 @@ class FdcanusbFrameStream : public FrameStream {
 
   FdcanusbFrameStream(const boost::asio::any_io_executor&, const Options&,
                       io::AsyncStream*);
+
+  /// This may be destroyed while operations are outstanding.  The
+  /// callback of a pending read will then never be invoked.
   ~FdcanusbFrameStream() override;
 
   Properties properties() const override;
@@ -60,7 +64,7 @@ class FdcanusbFrameStream : public FrameStream {
 
  private:
   class Impl;
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }

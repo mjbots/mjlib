@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <regex>
 
 #include <boost/asio/posix/stream_descriptor.hpp>
@@ -39,8 +40,6 @@
 #include "mjlib/base/fast_stream.h"
 #include "mjlib/base/system_error.h"
 #include "mjlib/io/deadline_timer.h"
-
-namespace pl = std::placeholders;
 
 namespace mjlib {
 namespace multiplex {
@@ -71,7 +70,11 @@ size_t RoundUpDlc(size_t value) {
 }
 }
 
-class SocketcanFrameStream::Impl {
+// Handlers can be invoked after we have been destroyed.  Thus they
+// have only a weak reference to this class, and share ownership of
+// the frame being transferred.
+class SocketcanFrameStream::Impl
+    : public std::enable_shared_from_this<SocketcanFrameStream::Impl> {
  public:
   Impl(const boost::asio::any_io_executor& executor, const Options& options)
       : options_(options),
@@ -98,11 +101,11 @@ class SocketcanFrameStream::Impl {
   }
 
   void AsyncWrite(const Frame* frame, io::ErrorCallback callback) {
-    send_frame_.can_id =
+    send_frame_->can_id =
         ((frame->source_id | (frame->request_reply ? 0x80 : 0x00)) << 8) |
         frame->dest_id;
-    if (send_frame_.can_id > 0x7ff) {
-      send_frame_.can_id |= CAN_EFF_FLAG;
+    if (send_frame_->can_id > 0x7ff) {
+      send_frame_->can_id |= CAN_EFF_FLAG;
     }
 
     // Without this guard a payload > 64 bytes would memcpy past the
@@ -112,15 +115,15 @@ class SocketcanFrameStream::Impl {
     MJ_ASSERT(frame->payload.size() <= CANFD_MAX_DLEN);
 
     const auto actual_size = RoundUpDlc(frame->payload.size());
-    send_frame_.len = actual_size;
-    std::memcpy(&send_frame_.data[0], &frame->payload[0], frame->payload.size());
+    send_frame_->len = actual_size;
+    std::memcpy(&send_frame_->data[0], &frame->payload[0], frame->payload.size());
     for (size_t i = frame->payload.size(); i < actual_size; i++) {
-      send_frame_.data[i] = 0x50;
+      send_frame_->data[i] = 0x50;
     }
 
     stream_.async_write_some(
-        boost::asio::buffer(&send_frame_, sizeof(send_frame_)),
-        [callback = std::move(callback)](
+        boost::asio::buffer(send_frame_.get(), sizeof(*send_frame_)),
+        [callback = std::move(callback), buffer = send_frame_](
             auto&& ec, auto&&) mutable { callback(ec); });
   }
 
@@ -152,15 +155,21 @@ class SocketcanFrameStream::Impl {
     auto this_index = ctx->index;
     ctx->index++;
     AsyncWrite((*ctx->frames)[this_index],
-               [ctx, this](const base::error_code& ec) {
+               [ctx, weak = weak_from_this(), executor = executor_](
+                   base::error_code ec) {
+                 auto self = weak.lock();
+                 if (!ec && !self) {
+                   // We were destroyed before the sequence finished.
+                   ec = boost::asio::error::operation_aborted;
+                 }
                  if (ec) {
                    // an error, bail early
                    boost::asio::post(
-                       executor_,
+                       executor,
                        std::bind(std::move(ctx->callback), ec));
                    return;
                  }
-                 this->StartWriteMultipleContext(ctx);
+                 self->StartWriteMultipleContext(ctx);
                });
   }
 
@@ -177,12 +186,18 @@ class SocketcanFrameStream::Impl {
       timer_.cancel();
     } else {
       timer_.expires_from_now(timeout);
-      timer_.async_wait(std::bind(&Impl::HandleTimer, this, pl::_1));
+      timer_.async_wait(
+          [weak = weak_from_this()](const base::error_code& ec) {
+            if (auto self = weak.lock()) { self->HandleTimer(ec); }
+          });
     }
 
     stream_.async_read_some(
-        boost::asio::buffer(&recv_frame_, sizeof(recv_frame_)),
-        std::bind(&Impl::HandleRead, this, pl::_1, pl::_2));
+        boost::asio::buffer(recv_frame_.get(), sizeof(*recv_frame_)),
+        [weak = weak_from_this(), buffer = recv_frame_](
+            const base::error_code& ec, size_t size) {
+          if (auto self = weak.lock()) { self->HandleRead(ec, size); }
+        });
   }
 
   void cancel() {
@@ -217,11 +232,11 @@ class SocketcanFrameStream::Impl {
     auto* frame = current_frame_;
     current_frame_ = nullptr;
 
-    frame->source_id = (recv_frame_.can_id & 0x7f00) >> 8;
-    frame->dest_id = (recv_frame_.can_id & 0x007f);
-    frame->request_reply = (recv_frame_.can_id & 0x8000) != 0;
-    frame->payload = std::string(reinterpret_cast<const char*>(&recv_frame_.data[0]),
-                                 recv_frame_.len);
+    frame->source_id = (recv_frame_->can_id & 0x7f00) >> 8;
+    frame->dest_id = (recv_frame_->can_id & 0x007f);
+    frame->request_reply = (recv_frame_->can_id & 0x8000) != 0;
+    frame->payload = std::string(reinterpret_cast<const char*>(&recv_frame_->data[0]),
+                                 recv_frame_->len);
 
     boost::asio::post(
         executor_,
@@ -252,8 +267,10 @@ class SocketcanFrameStream::Impl {
   Frame* current_frame_ = nullptr;
   mjlib::io::ErrorCallback current_callback_;
 
-  struct canfd_frame send_frame_ = {};
-  struct canfd_frame recv_frame_ = {};
+  const std::shared_ptr<struct canfd_frame> send_frame_ =
+      std::make_shared<struct canfd_frame>();
+  const std::shared_ptr<struct canfd_frame> recv_frame_ =
+      std::make_shared<struct canfd_frame>();
 
 };
 
@@ -295,7 +312,7 @@ class SocketcanFrameStream::Impl {
 
 SocketcanFrameStream::SocketcanFrameStream(
     const boost::asio::any_io_executor& executor, const Options& options)
-    : impl_(std::make_unique<Impl>(executor, options)) {}
+    : impl_(std::make_shared<Impl>(executor, options)) {}
 SocketcanFrameStream::~SocketcanFrameStream() {}
 
 FrameStream::Properties SocketcanFrameStream::properties() const {

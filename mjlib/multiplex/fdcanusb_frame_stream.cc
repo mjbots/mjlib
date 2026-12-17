@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <regex>
 
 #include <boost/algorithm/string.hpp>
@@ -31,8 +32,6 @@
 #include "mjlib/io/streambuf_read_stream.h"
 #include "mjlib/multiplex/format.h"
 #include "mjlib/multiplex/stream.h"
-
-namespace pl = std::placeholders;
 
 namespace mjlib {
 namespace multiplex {
@@ -95,35 +94,40 @@ int ParseHexByte(const char* value) {
 }
 }
 
-class FdcanusbFrameStream::Impl {
+// The underlying stream can hold on to our handlers and buffers after
+// we have been destroyed.  Thus all handlers have only a weak
+// reference to this class, and share ownership of any buffer that
+// the underlying stream is using.
+class FdcanusbFrameStream::Impl
+    : public std::enable_shared_from_this<FdcanusbFrameStream::Impl> {
  public:
   Impl(io::AsyncStream* stream) : stream_(stream) {}
 
   void AsyncWrite(const Frame* frame, io::ErrorCallback callback) {
-    write_buffer_.data()->clear();
+    write_buffer_->data()->clear();
 
-    EncodeFdcanusb(frame, &write_buffer_);
+    EncodeFdcanusb(frame, write_buffer_.get());
     outstanding_oks_++;
 
     boost::asio::async_write(
         *stream_,
-        boost::asio::buffer(write_buffer_.view()),
-        [callback = std::move(callback)](
+        boost::asio::buffer(write_buffer_->view()),
+        [callback = std::move(callback), buffer = write_buffer_](
             auto&& ec, auto&&) mutable { callback(ec); });
   }
 
   void AsyncWriteMultiple(const std::vector<const Frame*>& frames,
                           io::ErrorCallback callback) {
-    write_buffer_.data()->clear();
+    write_buffer_->data()->clear();
 
     for (auto& frame : frames) {
-      EncodeFdcanusb(frame, &write_buffer_);
+      EncodeFdcanusb(frame, write_buffer_.get());
       outstanding_oks_++;
     }
     boost::asio::async_write(
         *stream_,
-        boost::asio::buffer(write_buffer_.view()),
-        [callback = std::move(callback)](
+        boost::asio::buffer(write_buffer_->view()),
+        [callback = std::move(callback), buffer = write_buffer_](
             auto&& ec, auto&&) mutable { callback(ec); });
   }
 
@@ -140,7 +144,10 @@ class FdcanusbFrameStream::Impl {
       timer_.cancel();
     } else {
       timer_.expires_from_now(timeout);
-      timer_.async_wait(std::bind(&Impl::HandleTimer, this, pl::_1));
+      timer_.async_wait(
+          [weak = weak_from_this()](const base::error_code& ec) {
+            if (auto self = weak.lock()) { self->HandleTimer(ec); }
+          });
     }
 
     MaybeStartRead();
@@ -154,9 +161,9 @@ class FdcanusbFrameStream::Impl {
     if (outstanding_oks_ != 0) { return true; }
 
     // We need to see if there is a full "rcv" line in our buffer.
-    if (streambuf_.size() == 0) { return false; }
+    if (streambuf_->size() == 0) { return false; }
 
-    const auto buffers = streambuf_.data();
+    const auto buffers = streambuf_->data();
     auto begin = boost::asio::buffers_begin(buffers);
     auto end = boost::asio::buffers_end(buffers);
 
@@ -186,14 +193,17 @@ class FdcanusbFrameStream::Impl {
 
     read_outstanding_ = true;
     stream_->async_read_some(
-        streambuf_.prepare(kBlockSize),
-        std::bind(&Impl::HandleRead, this, pl::_1, pl::_2));
+        streambuf_->prepare(kBlockSize),
+        [weak = weak_from_this(), buffer = streambuf_](
+            const base::error_code& ec, size_t size) {
+          if (auto self = weak.lock()) { self->HandleRead(ec, size); }
+        });
   }
 
   void HandleRead(const base::error_code& ec, size_t size) {
     base::FailIf(ec);
 
-    streambuf_.commit(size);
+    streambuf_->commit(size);
     read_outstanding_ = false;
 
     while (current_callback_) {
@@ -207,7 +217,7 @@ class FdcanusbFrameStream::Impl {
     BOOST_ASSERT(current_frame_);
 
     // Look for a newline.
-    auto buffers = streambuf_.data();
+    auto buffers = streambuf_->data();
     const auto begin = iterator::begin(buffers);
     const auto end = iterator::end(buffers);
     const auto it = std::find_if(
@@ -216,14 +226,14 @@ class FdcanusbFrameStream::Impl {
       // No newline present.  See if we've exceeded our maximum line
       // length and can discard.
       if ((it - begin) > kMaxLineLength) {
-        streambuf_.consume(it - begin + 1);
+        streambuf_->consume(it - begin + 1);
       }
       return false;
     }
 
     // We have a line, try to handle it.
     ParseLine(std::string_view(&*begin, it - begin));
-    streambuf_.consume(it - begin + 1);
+    streambuf_->consume(it - begin + 1);
     return true;
   }
 
@@ -299,11 +309,13 @@ class FdcanusbFrameStream::Impl {
   }
 
   io::AsyncStream* const stream_;
-  base::FastOStringStream write_buffer_;
+  const std::shared_ptr<base::FastOStringStream> write_buffer_ =
+      std::make_shared<base::FastOStringStream>();
 
   bool read_outstanding_ = false;
   int outstanding_oks_ = 0;
-  boost::asio::streambuf streambuf_;
+  const std::shared_ptr<boost::asio::streambuf> streambuf_ =
+      std::make_shared<boost::asio::streambuf>();
   using const_buffers_type = boost::asio::streambuf::const_buffers_type;
   using iterator = boost::asio::buffers_iterator<const_buffers_type>;
 
@@ -317,7 +329,7 @@ class FdcanusbFrameStream::Impl {
 
 FdcanusbFrameStream::FdcanusbFrameStream(
     const boost::asio::any_io_executor&, const Options&, io::AsyncStream* stream)
-    : impl_(std::make_unique<Impl>(stream)) {}
+    : impl_(std::make_shared<Impl>(stream)) {}
 FdcanusbFrameStream::~FdcanusbFrameStream() {}
 
 FrameStream::Properties FdcanusbFrameStream::properties() const {

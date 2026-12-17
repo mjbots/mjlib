@@ -14,7 +14,12 @@
 
 #include "mjlib/multiplex/fdcanusb_frame_stream.h"
 
+#include <chrono>
+#include <optional>
+#include <thread>
+
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/test/auto_unit_test.hpp>
 
@@ -239,4 +244,103 @@ BOOST_FIXTURE_TEST_CASE(FdcanusbBackToBackFramesTest, Fixture) {
   BOOST_TEST(read_done == 2);
   BOOST_TEST(to_receive2.source_id == 4);
   BOOST_TEST(to_receive2.dest_id == 5);
+}
+
+namespace {
+/// Allows the frame stream to be destroyed while the underlying stream
+/// lives on.
+struct DestroyFixture {
+  DestroyFixture() {
+    dut.emplace(context.get_executor(), FdcanusbFrameStream::Options(),
+                client_side.get());
+  }
+
+  void Poll() {
+    context.poll();
+    context.restart();
+  }
+
+  void StartRead(boost::posix_time::time_duration timeout) {
+    dut->AsyncRead(&to_receive, timeout, [&](auto&&) {
+        read_done++;
+      });
+    Poll();
+    BOOST_TEST(read_done == 0);
+  }
+
+  // Complete the read which is still pending on the underlying stream.
+  void WriteFromServer() {
+    int write_done = 0;
+    boost::asio::async_write(
+        *server_side,
+        boost::asio::buffer("rcv 405 20\n", 11),
+        [&](auto&& ec, size_t) {
+          mjlib::base::FailIf(ec);
+          write_done++;
+        });
+    Poll();
+    BOOST_TEST(write_done == 1);
+  }
+
+  boost::asio::io_context context;
+  io::StreamPipeFactory pipe_factory{context.get_executor()};
+  io::SharedStream client_side{pipe_factory.GetStream("", 1)};
+  io::SharedStream server_side{pipe_factory.GetStream("", 0)};
+  std::optional<FdcanusbFrameStream> dut;
+
+  Frame to_receive;
+  int read_done = 0;
+};
+}
+
+BOOST_FIXTURE_TEST_CASE(FdcanusbFrameStreamDestroyDuringRead, DestroyFixture) {
+  StartRead({});
+  dut.reset();
+  WriteFromServer();
+
+  // The callback is discarded.
+  BOOST_TEST(read_done == 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(FdcanusbFrameStreamDestroyAbortedRead, DestroyFixture) {
+  StartRead({});
+  dut.reset();
+  client_side->cancel();
+  Poll();
+  BOOST_TEST(read_done == 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(FdcanusbFrameStreamDestroyExpiredTimer, DestroyFixture) {
+  StartRead(boost::posix_time::milliseconds(5));
+
+  // Queue something ahead of the expired timer's handler, which
+  // destroys the stream when that handler is already ready to run.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  boost::asio::post(context, [&]() { dut.reset(); });
+  Poll();
+  BOOST_TEST(read_done == 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(FdcanusbFrameStreamDestroyDuringWrite, DestroyFixture) {
+  Frame to_send;
+  to_send.source_id = 1;
+  to_send.dest_id = 2;
+  to_send.request_reply = false;
+  to_send.payload = "a";
+
+  int write_done = 0;
+  dut->AsyncWrite(&to_send, [&](const mjlib::base::error_code& ec) {
+      mjlib::base::FailIf(ec);
+      write_done++;
+    });
+  Poll();
+  BOOST_TEST(write_done == 0);
+
+  dut.reset();
+
+  // The data must still be valid when the peer gets around to reading.
+  io::test::Reader server_reader{server_side.get()};
+  Poll();
+  BOOST_TEST(write_done == 1);
+  BOOST_TEST(server_reader.data() == "can send 102 61\n");
 }

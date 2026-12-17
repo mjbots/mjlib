@@ -15,6 +15,7 @@
 #include "mjlib/multiplex/rs485_frame_stream.h"
 
 #include <functional>
+#include <memory>
 
 #include <boost/asio/post.hpp>
 #include <boost/asio/write.hpp>
@@ -28,8 +29,6 @@
 #include "mjlib/multiplex/format.h"
 #include "mjlib/multiplex/stream.h"
 
-namespace pl = std::placeholders;
-
 namespace mjlib {
 namespace multiplex {
 
@@ -37,34 +36,41 @@ namespace {
 constexpr size_t kBlockSize = 4096;
 }
 
-class Rs485FrameStream::Impl {
+// The underlying stream can hold on to our handlers and buffers after
+// we have been destroyed.  Thus all handlers have only a weak
+// reference to this class, and share ownership of any buffer that
+// the underlying stream is using.
+class Rs485FrameStream::Impl
+    : public std::enable_shared_from_this<Rs485FrameStream::Impl> {
  public:
   Impl(io::AsyncStream* stream) : stream_(stream) {}
 
   void AsyncWrite(const Frame* frame, io::ErrorCallback callback) {
-    write_buffer_.data()->clear();
+    write_buffer_->data()->clear();
 
-    frame->encode(&write_buffer_);
+    frame->encode(write_buffer_.get());
 
     boost::asio::async_write(
         *stream_,
-        boost::asio::buffer(write_buffer_.view()),
-        [callback = std::move(callback)](auto&& ec, auto&&) mutable {
+        boost::asio::buffer(write_buffer_->view()),
+        [callback = std::move(callback), buffer = write_buffer_](
+            auto&& ec, auto&&) mutable {
           callback(ec);
         });
   }
 
   void AsyncWriteMultiple(const std::vector<const Frame*>& frames,
                           io::ErrorCallback callback) {
-    write_buffer_.data()->clear();
+    write_buffer_->data()->clear();
 
     for (auto& frame : frames) {
-      frame->encode(&write_buffer_);
+      frame->encode(write_buffer_.get());
     }
     boost::asio::async_write(
         *stream_,
-        boost::asio::buffer(write_buffer_.view()),
-        [callback = std::move(callback)](auto&& ec, auto&&) mutable {
+        boost::asio::buffer(write_buffer_->view()),
+        [callback = std::move(callback), buffer = write_buffer_](
+            auto&& ec, auto&&) mutable {
           callback(ec);
         });
   }
@@ -82,7 +88,10 @@ class Rs485FrameStream::Impl {
       timer_.cancel();
     } else {
       timer_.expires_from_now(timeout);
-      timer_.async_wait(std::bind(&Impl::HandleTimer, this, pl::_1));
+      timer_.async_wait(
+          [weak = weak_from_this()](const base::error_code& ec) {
+            if (auto self = weak.lock()) { self->HandleTimer(ec); }
+          });
     }
 
     MaybeStartRead();
@@ -102,7 +111,7 @@ class Rs485FrameStream::Impl {
   }
 
   bool read_data_queued() const {
-    return streambuf_.size() > 0;
+    return streambuf_->size() > 0;
   }
 
   boost::asio::any_io_executor get_executor() const {
@@ -123,14 +132,17 @@ class Rs485FrameStream::Impl {
 
     read_outstanding_ = true;
     stream_->async_read_some(
-        streambuf_.prepare(kBlockSize),
-        std::bind(&Impl::HandleRead, this, pl::_1, pl::_2));
+        streambuf_->prepare(kBlockSize),
+        [weak = weak_from_this(), buffer = streambuf_](
+            const base::error_code& ec, size_t size) {
+          if (auto self = weak.lock()) { self->HandleRead(ec, size); }
+        });
   }
 
   void HandleRead(const base::error_code& ec, size_t size) {
     base::FailIf(ec);
 
-    streambuf_.commit(size);
+    streambuf_->commit(size);
     read_outstanding_ = false;
 
     if (current_callback_) {
@@ -148,7 +160,7 @@ class Rs485FrameStream::Impl {
       // anything that doesn't look like a frame.
       DiscardUntil(Format::kHeader & 0xff);
 
-      io::StreambufReadStream stream{&streambuf_};
+      io::StreambufReadStream stream{streambuf_.get()};
       base::CrcReadStream<boost::crc_ccitt_type> crc_stream{stream};
       ReadStream reader{crc_stream};
 
@@ -156,7 +168,7 @@ class Rs485FrameStream::Impl {
       if (!maybe_header) { return; }
       if (*maybe_header != Format::kHeader) {
         // Discard two bytes and try again.
-        streambuf_.consume(2);
+        streambuf_->consume(2);
         continue;
       }
 
@@ -180,7 +192,7 @@ class Rs485FrameStream::Impl {
       // from a single 14-byte malformed packet.
       constexpr uint32_t kMaxFramePayload = 65535;
       if (*maybe_payload_size > kMaxFramePayload) {
-        streambuf_.consume(2);
+        streambuf_->consume(2);
         continue;
       }
 
@@ -203,13 +215,13 @@ class Rs485FrameStream::Impl {
       // We have enough data.  Let's see if the checksum matches.
       if (calculated_checksum != *read_checksum) {
         // Nope.  Skip this header and try again.
-        streambuf_.consume(2);
+        streambuf_->consume(2);
         continue;
 
         // Maybe we should instead report this as an error?
       }
 
-      streambuf_.consume(stream.offset());
+      streambuf_->consume(stream.offset());
 
       // Woot!  We have a full functioning frame.  Let's report that.
       current_frame_ = nullptr;
@@ -225,13 +237,13 @@ class Rs485FrameStream::Impl {
   }
 
   void DiscardUntil(uint8_t value) {
-    auto buffers = streambuf_.data();
+    auto buffers = streambuf_->data();
     const auto begin = iterator::begin(buffers);
     const auto end = iterator::end(buffers);
     const auto it = std::find_if(
         begin, end, [&](char c) { return static_cast<uint8_t>(c) == value; });
     const auto to_discard = it - begin;
-    streambuf_.consume(to_discard);
+    streambuf_->consume(to_discard);
   }
 
   void HandleTimer(const base::error_code& ec) {
@@ -252,10 +264,12 @@ class Rs485FrameStream::Impl {
   }
 
   io::AsyncStream* const stream_;
-  base::FastOStringStream write_buffer_;
+  const std::shared_ptr<base::FastOStringStream> write_buffer_ =
+      std::make_shared<base::FastOStringStream>();
 
   bool read_outstanding_ = false;
-  boost::asio::streambuf streambuf_;
+  const std::shared_ptr<boost::asio::streambuf> streambuf_ =
+      std::make_shared<boost::asio::streambuf>();
   using const_buffers_type = boost::asio::streambuf::const_buffers_type;
   using iterator = boost::asio::buffers_iterator<const_buffers_type>;
 
@@ -267,7 +281,7 @@ class Rs485FrameStream::Impl {
 
 Rs485FrameStream::Rs485FrameStream(
     const boost::asio::any_io_executor&, const Options&, io::AsyncStream* stream)
-    : impl_(std::make_unique<Impl>(stream)) {}
+    : impl_(std::make_shared<Impl>(stream)) {}
 Rs485FrameStream::~Rs485FrameStream() {}
 
 FrameStream::Properties Rs485FrameStream::properties() const {

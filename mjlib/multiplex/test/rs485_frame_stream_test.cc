@@ -14,7 +14,12 @@
 
 #include "mjlib/multiplex/rs485_frame_stream.h"
 
+#include <chrono>
+#include <optional>
+#include <thread>
+
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/test/auto_unit_test.hpp>
 
@@ -210,4 +215,117 @@ BOOST_FIXTURE_TEST_CASE(Rs485FrameStreamReadOversizeVaruintTest, Fixture) {
   // rather than a successful read.
   BOOST_TEST(write_done == 1);
   BOOST_TEST(read_done == 0);
+}
+
+namespace {
+/// Allows the frame stream to be destroyed while the underlying stream
+/// lives on.
+struct DestroyFixture {
+  DestroyFixture() {
+    dut.emplace(context.get_executor(), Rs485FrameStream::Options(),
+                client_side.get());
+  }
+
+  void Poll() {
+    context.poll();
+    context.restart();
+  }
+
+  void StartRead(boost::posix_time::time_duration timeout) {
+    dut->AsyncRead(&to_receive, timeout, [&](auto&& ec) {
+        read_done++;
+        read_ec = ec;
+      });
+    Poll();
+    BOOST_TEST(read_done == 0);
+  }
+
+  // Complete the read which is still pending on the underlying stream.
+  void WriteFromServer() {
+    int write_done = 0;
+    boost::asio::async_write(
+        *server_side,
+        boost::asio::buffer("\x54\xab\x04\x05\x01\x20\xec\x88", 8),
+        [&](auto&& ec, size_t) {
+          mjlib::base::FailIf(ec);
+          write_done++;
+        });
+    Poll();
+    BOOST_TEST(write_done == 1);
+  }
+
+  boost::asio::io_context context;
+  io::StreamPipeFactory pipe_factory{context.get_executor()};
+  io::SharedStream client_side{pipe_factory.GetStream("", 1)};
+  io::SharedStream server_side{pipe_factory.GetStream("", 0)};
+  std::optional<Rs485FrameStream> dut;
+
+  Frame to_receive;
+  int read_done = 0;
+  mjlib::base::error_code read_ec;
+};
+}
+
+BOOST_FIXTURE_TEST_CASE(Rs485FrameStreamCancelAndDestroy, DestroyFixture) {
+  StartRead({});
+  dut->cancel();
+  dut.reset();
+  Poll();
+  BOOST_TEST(read_done == 1);
+  BOOST_TEST((read_ec == boost::asio::error::operation_aborted));
+
+  WriteFromServer();
+  BOOST_TEST(read_done == 1);
+}
+
+BOOST_FIXTURE_TEST_CASE(Rs485FrameStreamDestroyDuringRead, DestroyFixture) {
+  StartRead({});
+  dut.reset();
+  WriteFromServer();
+
+  // Without a cancel, the callback is discarded.
+  BOOST_TEST(read_done == 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(Rs485FrameStreamDestroyAbortedRead, DestroyFixture) {
+  StartRead({});
+  dut.reset();
+  client_side->cancel();
+  Poll();
+  BOOST_TEST(read_done == 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(Rs485FrameStreamDestroyExpiredTimer, DestroyFixture) {
+  StartRead(boost::posix_time::milliseconds(5));
+
+  // Queue something ahead of the expired timer's handler, which
+  // destroys the stream when that handler is already ready to run.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  boost::asio::post(context, [&]() { dut.reset(); });
+  Poll();
+  BOOST_TEST(read_done == 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(Rs485FrameStreamDestroyDuringWrite, DestroyFixture) {
+  Frame to_send;
+  to_send.source_id = 1;
+  to_send.dest_id = 2;
+  to_send.request_reply = false;
+
+  int write_done = 0;
+  dut->AsyncWrite(&to_send, [&](const mjlib::base::error_code& ec) {
+      mjlib::base::FailIf(ec);
+      write_done++;
+    });
+  Poll();
+  BOOST_TEST(write_done == 0);
+
+  dut.reset();
+
+  // The data must still be valid when the peer gets around to reading.
+  io::test::Reader server_reader{server_side.get()};
+  Poll();
+  BOOST_TEST(write_done == 1);
+  BOOST_TEST(server_reader.data() ==
+             std::string("\x54\xab\x01\x02\x00\x03\x28", 7));
 }
