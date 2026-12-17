@@ -214,6 +214,7 @@ cc_test(
         "test/repeating_timer_test.cc",
         "test/selector_test.cc",
         "test/stream_copy_test.cc",
+        "test/stream_lifetime_test.cc",
         "test/streambuf_read_stream_test.cc",
         "test/test_main.cc",
         "test/virtual_deadline_timer_test.cc",
@@ -239,6 +240,7 @@ cc_test(
         ":stream_factory",
         "//mjlib/base:clipp",
         "//mjlib/base:collapse_whitespace",
+        "//mjlib/base:fail",
         "@boost//:test",
     ] + select({
         "@bazel_tools//src/conditions:windows": [],
